@@ -3,6 +3,8 @@ package evals_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -432,5 +434,149 @@ func TestAveragesNilWhenAllGroupsFail(t *testing.T) {
 	}
 	if report.Averages() != nil {
 		t.Fatalf("expected nil averages when all groups are failure-only, got %+v", report.Averages())
+	}
+}
+
+type passAssertion struct{ pass bool }
+
+func (e passAssertion) EvaluationName() string { return "pass" }
+
+func (e passAssertion) Evaluate(_ context.Context, _ *evals.EvaluatorContext[int, int, any]) (evals.Output, error) {
+	return evals.Assertion(e.pass), nil
+}
+
+type failWithReason struct{}
+
+func (failWithReason) EvaluationName() string { return "failWithReason" }
+
+func (failWithReason) Evaluate(_ context.Context, _ *evals.EvaluatorContext[int, int, any]) (evals.Output, error) {
+	return evals.Assertion(false).WithReason("because reasons"), nil
+}
+
+type erroringEvaluator struct{}
+
+func (erroringEvaluator) EvaluationName() string { return "erroring" }
+
+func (erroringEvaluator) Evaluate(_ context.Context, _ *evals.EvaluatorContext[int, int, any]) (evals.Output, error) {
+	return nil, errors.New("evaluator boom")
+}
+
+type threePassesOrOneFailure struct{}
+
+func (threePassesOrOneFailure) EvaluationName() string { return "weights" }
+
+func (threePassesOrOneFailure) Evaluate(_ context.Context, ec *evals.EvaluatorContext[int, int, any]) (evals.Output, error) {
+	if ec.Inputs == 3 {
+		return evals.Named("a", evals.Assertion(true), "b", evals.Assertion(true), "c", evals.Assertion(true)), nil
+	}
+	return evals.Named("x", evals.Assertion(false)), nil
+}
+
+func oneCase(evaluators ...evals.Evaluator[int, int, any]) []evals.Case[int, int, any] {
+	return []evals.Case[int, int, any]{
+		evals.NewCase[int, int, any](1, evals.WithCaseName[int, int, any]("basic"),
+			evals.WithCaseEvaluators[int, int, any](evaluators...)),
+	}
+}
+
+func assertPassedError(t *testing.T, report *evals.EvaluationReport[int, int, any], c evals.PassCriteria, want string) {
+	t.Helper()
+	err := report.AssertPassed(c)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("AssertPassed() = %v, want error containing %q", err, want)
+	}
+}
+
+func assertPassedOK(t *testing.T, report *evals.EvaluationReport[int, int, any], c evals.PassCriteria) {
+	t.Helper()
+	if err := report.AssertPassed(c); err != nil {
+		t.Fatalf("AssertPassed() = %v, want nil", err)
+	}
+}
+
+func TestAssertPassed(t *testing.T) {
+	report := mustEvaluate(t, mustDataset(t, "ok", oneCase(passAssertion{pass: true})), identityTask)
+	assertPassedOK(t, report, evals.DefaultPassCriteria())
+}
+
+func TestAssertPassedFailsOnTaskFailures(t *testing.T) {
+	failing := func(context.Context, int) (int, error) { return 0, errors.New("task boom") }
+	report := mustEvaluate(t, mustDataset(t, "task-fail", oneCase(passAssertion{pass: true})), failing)
+
+	assertPassedError(t, report, evals.DefaultPassCriteria(), "1 task failure")
+	c := evals.DefaultPassCriteria()
+	c.FailOnTaskFailures = false
+	c.RequireAssertions = false
+	assertPassedOK(t, report, c)
+}
+
+func TestAssertPassedFailsOnEvaluatorFailures(t *testing.T) {
+	report := mustEvaluate(t, mustDataset(t, "eval-fail", oneCase(passAssertion{pass: true}, erroringEvaluator{})), identityTask)
+
+	assertPassedError(t, report, evals.DefaultPassCriteria(), "1 evaluator failure")
+	c := evals.DefaultPassCriteria()
+	c.FailOnEvaluatorFailures = false
+	assertPassedOK(t, report, c)
+}
+
+func TestAssertPassedRequiresAssertions(t *testing.T) {
+	report := mustEvaluate(t, mustDataset(t, "no-evaluators", oneCase()), identityTask)
+
+	assertPassedError(t, report, evals.DefaultPassCriteria(), "no assertions were produced")
+	c := evals.DefaultPassCriteria()
+	c.RequireAssertions = false
+	assertPassedOK(t, report, c)
+}
+
+func TestAssertPassedFailedAssertions(t *testing.T) {
+	report := mustEvaluate(t, mustDataset(t, "reasoned", oneCase(failWithReason{})), identityTask)
+
+	err := report.AssertPassed(evals.DefaultPassCriteria())
+	want := `evaluation "task" failed its pass criteria:
+
+- 0/1 assertions passed, below the required pass rate of 1
+- 1 failed assertion
+
+Failed assertions:
+- basic: failWithReason - because reasons`
+	if err == nil || err.Error() != want {
+		t.Fatalf("AssertPassed() = %v, want %q", err, want)
+	}
+
+	c := evals.DefaultPassCriteria()
+	c.IncludeReasons = false
+	if err := report.AssertPassed(c); err == nil || strings.Contains(err.Error(), "because reasons") {
+		t.Fatalf("AssertPassed() = %v, want an error without the reason", err)
+	}
+
+	c.MinAssertionPassRate = 0
+	assertPassedOK(t, report, c)
+	c.MinAssertionPassRate = 1.5
+	assertPassedError(t, report, c, "MinAssertionPassRate must be between 0 and 1")
+}
+
+func TestAssertPassedTruncatesFailedAssertions(t *testing.T) {
+	var cases []evals.Case[int, int, any]
+	for i := range 12 {
+		cases = append(cases, evals.NewCase[int, int, any](i, evals.WithCaseName[int, int, any](fmt.Sprintf("case-%d", i))))
+	}
+	report := mustEvaluate(t, mustDataset(t, "many-wrong", cases, passAssertion{pass: false}), identityTask)
+
+	assertPassedError(t, report, evals.DefaultPassCriteria(), "- ... 2 more")
+}
+
+func TestAssertPassedWeighsEveryAssertionOnce(t *testing.T) {
+	for _, repeat := range []int{1, 2} {
+		cases := []evals.Case[int, int, any]{
+			evals.NewCase[int, int, any](3, evals.WithCaseName[int, int, any]("many")),
+			evals.NewCase[int, int, any](1, evals.WithCaseName[int, int, any]("one")),
+		}
+		report := mustEvaluate(t, mustDataset(t, "weights", cases, threePassesOrOneFailure{}), identityTask, evals.Config{Repeat: repeat})
+
+		c := evals.DefaultPassCriteria()
+		c.MinAssertionPassRate = 0.75
+		assertPassedOK(t, report, c)
+		c.MinAssertionPassRate = 0.8
+		assertPassedError(t, report, c, fmt.Sprintf("%d/%d assertions passed, below the required pass rate of 0.8", 3*repeat, 4*repeat))
 	}
 }

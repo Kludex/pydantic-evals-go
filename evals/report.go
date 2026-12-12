@@ -1,7 +1,10 @@
 package evals
 
 import (
+	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -423,6 +426,112 @@ func (r *EvaluationReport[I, O, M]) Averages() *ReportCaseAggregate {
 		return &agg
 	}
 	return nil
+}
+
+// PassCriteria decides whether [EvaluationReport.AssertPassed] accepts a report.
+type PassCriteria struct {
+	// MinAssertionPassRate is the share of assertions, from 0 to 1, that must
+	// pass. Every assertion of every run counts once. Zero skips the check. A
+	// report without assertions has no pass rate, so RequireAssertions alone
+	// decides whether it fails.
+	MinAssertionPassRate float64
+	// RequireAssertions fails the report when the evaluators produced no assertions.
+	RequireAssertions bool
+	// FailOnTaskFailures fails the report when the task returned an error on any case.
+	FailOnTaskFailures bool
+	// FailOnEvaluatorFailures fails the report when a case evaluator returned an error.
+	FailOnEvaluatorFailures bool
+	// IncludeReasons shows the reasons failed assertions give in the error message.
+	IncludeReasons bool
+}
+
+// DefaultPassCriteria returns the strictest criteria: every assertion passes,
+// at least one assertion exists, and no task or evaluator failed.
+func DefaultPassCriteria() PassCriteria {
+	return PassCriteria{
+		MinAssertionPassRate:    1,
+		RequireAssertions:       true,
+		FailOnTaskFailures:      true,
+		FailOnEvaluatorFailures: true,
+		IncludeReasons:          true,
+	}
+}
+
+// AssertPassed returns an error if the report does not meet the criteria.
+//
+// Call it on the report of [Dataset.Evaluate] to fail a test, a CI script or
+// any other gate on the results:
+//
+//	if err := report.AssertPassed(evals.DefaultPassCriteria()); err != nil {
+//		t.Fatal(err)
+//	}
+//
+// The error lists the criteria that were not met and the first ten failed
+// assertions; use [EvaluationReport.Render] to see the full report. It also
+// returns an error if MinAssertionPassRate is not between 0 and 1.
+func (r *EvaluationReport[I, O, M]) AssertPassed(c PassCriteria) error {
+	if c.MinAssertionPassRate < 0 || c.MinAssertionPassRate > 1 {
+		return errors.New("MinAssertionPassRate must be between 0 and 1")
+	}
+
+	var problems []string
+	if c.FailOnTaskFailures && len(r.Failures) > 0 {
+		problems = append(problems, pluralize(len(r.Failures), "task failure"))
+	}
+
+	var total, passed, evaluatorFailures int
+	var failed []string
+	for _, rc := range r.Cases {
+		evaluatorFailures += len(rc.EvaluatorFailures)
+		for _, name := range sortedKeys(rc.Assertions) {
+			a := rc.Assertions[name]
+			total++
+			if a.Value.(Bool) {
+				passed++
+				continue
+			}
+			line := fmt.Sprintf("- %s: %s", rc.Name, a.Name)
+			if c.IncludeReasons && a.Reason != "" {
+				line += " - " + a.Reason
+			}
+			failed = append(failed, line)
+		}
+	}
+	switch {
+	case total == 0 && c.RequireAssertions:
+		problems = append(problems, "no assertions were produced")
+	case total > 0 && float64(passed)/float64(total) < c.MinAssertionPassRate:
+		problems = append(problems,
+			fmt.Sprintf("%d/%d assertions passed, below the required pass rate of %v", passed, total, c.MinAssertionPassRate),
+			pluralize(len(failed), "failed assertion"),
+		)
+	}
+	if c.FailOnEvaluatorFailures && evaluatorFailures > 0 {
+		problems = append(problems, pluralize(evaluatorFailures, "evaluator failure"))
+	}
+
+	if len(problems) == 0 {
+		return nil
+	}
+	lines := []string{fmt.Sprintf("evaluation %q failed its pass criteria:", r.Name), ""}
+	for _, p := range problems {
+		lines = append(lines, "- "+p)
+	}
+	if len(failed) > 0 {
+		lines = append(lines, "", "Failed assertions:")
+		if len(failed) > 10 {
+			failed = append(failed[:10], fmt.Sprintf("- ... %d more", len(failed)-10))
+		}
+		lines = append(lines, failed...)
+	}
+	return errors.New(strings.Join(lines, "\n"))
+}
+
+func pluralize(count int, singular string) string {
+	if count == 1 {
+		return fmt.Sprintf("%d %s", count, singular)
+	}
+	return fmt.Sprintf("%d %ss", count, singular)
 }
 
 // sortedKeys returns the keys of a map in sorted order, for deterministic output.
